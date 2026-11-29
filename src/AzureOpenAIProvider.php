@@ -24,6 +24,7 @@ use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
 use PapiAI\Core\Exception\UnknownEffortException;
+use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
 use PapiAI\Core\Role;
@@ -74,6 +75,7 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
      * @param string $endpoint   Azure resource endpoint URL (e.g. https://myresource.openai.azure.com)
      * @param string $deployment Model deployment name configured in Azure portal
      * @param string $apiVersion Azure OpenAI API version to use
+     * @param Timeouts $timeouts How long to wait on the network
      */
     public function __construct(
         private readonly string $apiKey,
@@ -81,6 +83,7 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
         private readonly string $deployment,
         private readonly string $apiVersion = '2024-06-01',
         private readonly ?Effort $defaultEffort = null,
+        private readonly Timeouts $timeouts = new Timeouts(),
     ) {
     }
 
@@ -610,8 +613,10 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
                 return strlen($header);
             },
         ]);
+        $this->timeouts->applyTo($ch);
 
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
@@ -662,8 +667,10 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
                 return strlen($header);
             },
         ]);
+        $this->timeouts->applyTo($ch);
 
         $response = curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $error = curl_error($ch);
 
@@ -708,8 +715,10 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
                 return strlen($data);
             },
         ]);
+        $this->timeouts->applyToStream($ch);
 
         curl_exec($ch);
+        $this->timeouts->throwIfTimedOut($ch, $this->getName());
 
         yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer);
     }
