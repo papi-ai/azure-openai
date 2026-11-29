@@ -42,6 +42,7 @@ final class AzureOpenAIProviderFactory extends AbstractProviderFactory
             new Setting('deployment', true, 'Deployment name, sent as the model'),
             new Setting('api_version', false, 'API version for embeddings'),
             new Setting('effort', false, 'Default reasoning effort, used when a request sets none'),
+            ...$this->timeoutSettings(),
         ];
     }
 
@@ -53,6 +54,7 @@ final class AzureOpenAIProviderFactory extends AbstractProviderFactory
             'deployment' => $values->string('deployment'),
             'apiVersion' => $values->stringOrNull('api_version'),
             'defaultEffort' => $values->effort(),
+            'timeouts' => $values->timeouts(),
         ]));
     }
 }

@@ -17,6 +17,7 @@ use PapiAI\AzureOpenAI\AzureOpenAIProviderFactory;
 use PapiAI\Core\Effort;
 use PapiAI\Core\Exception\ConfigurationException;
 use PapiAI\Core\Factory\ComposerDiscovery;
+use PapiAI\Core\Http\Timeouts;
 
 describe('AzureOpenAIProviderFactory', function () {
     beforeEach(function () {
@@ -38,7 +39,7 @@ describe('AzureOpenAIProviderFactory', function () {
     });
 
     it('takes what the constructor takes', function () {
-        expect(array_map(fn ($setting) => $setting->name, $this->factory->settings()))->toBe(['api_key', 'endpoint', 'deployment', 'api_version', 'effort']);
+        expect(array_map(fn ($setting) => $setting->name, $this->factory->settings()))->toBe(['api_key', 'endpoint', 'deployment', 'api_version', 'effort', 'connect_timeout', 'timeout', 'stream_idle_timeout']);
     });
 
     it('builds the provider from its settings', function () {
@@ -62,6 +63,16 @@ describe('AzureOpenAIProviderFactory', function () {
         $provider = $this->factory->create(['api_key' => 'k', 'endpoint' => 'https://res.openai.azure.com', 'deployment' => 'my-deployment']);
 
         expect(($this->property)($provider, 'apiVersion'))->toBe('2024-06-01');
+    });
+
+    it('takes its timeouts from the settings, in seconds', function () {
+        $provider = $this->factory->create(['api_key' => 'k', 'endpoint' => 'https://example.openai.azure.com', 'deployment' => 'd', 'connect_timeout' => 5, 'timeout' => 120, 'stream_idle_timeout' => 30]);
+
+        expect(($this->property)($provider, 'timeouts'))->toEqual(new Timeouts(connect: 5, total: 120, idle: 30));
+    });
+
+    it('keeps the usual timeouts when none is set', function () {
+        expect(($this->property)($this->factory->create(['api_key' => 'k', 'endpoint' => 'https://example.openai.azure.com', 'deployment' => 'd']), 'timeouts'))->toEqual(new Timeouts());
     });
 
     it('refuses to build without its required settings', function () {
