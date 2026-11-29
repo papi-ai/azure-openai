@@ -25,7 +25,7 @@ composer ci            # Run all checks (lint + analyse + test:coverage)
 
 ## Architecture Rules
 
-- **ext-curl only** — direct HTTP via cURL, no Guzzle or HTTP abstraction layers
+- **One transport**: HTTP goes through core's `TransportInterface`, which `CurlTransport` implements with ext-curl. No Guzzle, no PSR-18 client
 - **Provider packages are thin** — one main class converting between core types and API formats
 - **Implement core interfaces** — ProviderInterface and any capability interfaces from papi-core
 - **Immutable value objects** — use core Message, Response, ToolCall types

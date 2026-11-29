@@ -18,12 +18,16 @@ use Generator;
 use PapiAI\Core\Contracts\EmbeddingProviderInterface;
 use PapiAI\Core\Contracts\NamedToolSelectableInterface;
 use PapiAI\Core\Contracts\ProviderInterface;
+use PapiAI\Core\Contracts\TransportInterface;
 use PapiAI\Core\Effort;
 use PapiAI\Core\EmbeddingResponse;
 use PapiAI\Core\Exception\AuthenticationException;
 use PapiAI\Core\Exception\ProviderException;
 use PapiAI\Core\Exception\RateLimitException;
 use PapiAI\Core\Exception\UnknownEffortException;
+use PapiAI\Core\Http\CurlTransport;
+use PapiAI\Core\Http\HttpRequest;
+use PapiAI\Core\Http\ProviderTransport;
 use PapiAI\Core\Http\Timeouts;
 use PapiAI\Core\Message;
 use PapiAI\Core\Response;
@@ -43,8 +47,8 @@ use RuntimeException;
  * Azure-specific deployment-based endpoint structure. Supports chat completions, streaming,
  * tool calling, vision (multimodal), structured JSON output, and text embeddings.
  *
- * Authentication is via api-key header. All HTTP is done with ext-curl directly,
- * with no HTTP abstraction layer.
+ * Authentication is via api-key header. All HTTP goes through core's transport,
+ * which uses ext-curl unless another is given.
  *
  * Chat uses the v1 surface, {endpoint}/openai/v1/responses, with the deployment named in the body.
  * Embeddings use {endpoint}/openai/deployments/{deployment}/embeddings?api-version={version}.
@@ -68,6 +72,8 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
      */
     private const OFFERED_EFFORT = [Effort::Low, Effort::Medium, Effort::High];
 
+    private readonly ProviderTransport $http;
+
     /**
      * Create a new Azure OpenAI provider instance.
      *
@@ -76,6 +82,7 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
      * @param string $deployment Model deployment name configured in Azure portal
      * @param string $apiVersion Azure OpenAI API version to use
      * @param Timeouts $timeouts How long to wait on the network
+     * @param TransportInterface|null $transport What carries the requests; a CurlTransport with those timeouts unless given
      */
     public function __construct(
         private readonly string $apiKey,
@@ -84,7 +91,9 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
         private readonly string $apiVersion = '2024-06-01',
         private readonly ?Effort $defaultEffort = null,
         private readonly Timeouts $timeouts = new Timeouts(),
+        ?TransportInterface $transport = null,
     ) {
+        $this->http = new ProviderTransport($this->getName(), $transport ?? new CurlTransport($timeouts));
     }
 
     /**
@@ -170,7 +179,7 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limits are exceeded (HTTP 429)
      * @throws ProviderException       When the API returns any other error (HTTP 4xx/5xx)
-     * @throws RuntimeException        When the cURL request itself fails
+     * @throws RuntimeException        When the request gets no answer
      */
     public function embed(string|array $input, array $options = []): EmbeddingResponse
     {
@@ -557,27 +566,7 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
     }
 
     /**
-     * Parse response headers from a cURL header callback.
-     *
-     * @param string $rawHeaders
-     *
-     * @return array<string, string>
-     */
-    private function parseResponseHeaders(string $rawHeaders): array
-    {
-        $headers = [];
-        foreach (explode("\r\n", $rawHeaders) as $line) {
-            if (str_contains($line, ':')) {
-                [$key, $value] = explode(':', $line, 2);
-                $headers[strtolower(trim($key))] = trim($value);
-            }
-        }
-
-        return $headers;
-    }
-
-    /**
-     * Make a chat completions API request via cURL.
+     * Make a chat completions API request.
      *
      * Sends a POST request to the Azure OpenAI chat completions endpoint
      * and returns the decoded JSON response.
@@ -589,49 +578,30 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limits are exceeded (HTTP 429)
      * @throws ProviderException       When the API returns any other error (HTTP 4xx/5xx)
-     * @throws RuntimeException        When the cURL request itself fails
+     * @throws RuntimeException        When the request gets no answer
      *
      * @codeCoverageIgnore
      */
     protected function request(array $payload): array
     {
         $url = $this->buildChatUrl();
-        $ch = curl_init($url);
-
-        $rawHeaders = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'api-key: ' . $this->apiKey,
-            ],
-            CURLOPT_HEADERFUNCTION => function ($ch, $header) use (&$rawHeaders) {
-                $rawHeaders .= $header;
-
-                return strlen($header);
-            },
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("Azure OpenAI API request failed: {$error}");
-        }
+        $answer = $this->http->send(new HttpRequest(
+            'POST',
+            $url,
+            ['Content-Type: application/json', 'api-key: ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         $data = json_decode($response, true);
-        $this->handleErrorResponse($httpCode, $data, $this->parseResponseHeaders($rawHeaders));
+        $this->handleErrorResponse($httpCode, $data, $answer->headers());
 
         return $data;
     }
 
     /**
-     * Make an embeddings API request via cURL.
+     * Make an embeddings API request.
      *
      * Sends a POST request to the Azure OpenAI embeddings endpoint
      * and returns the decoded JSON response.
@@ -643,49 +613,30 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
      * @throws AuthenticationException When the API key is invalid (HTTP 401)
      * @throws RateLimitException      When rate limits are exceeded (HTTP 429)
      * @throws ProviderException       When the API returns any other error (HTTP 4xx/5xx)
-     * @throws RuntimeException        When the cURL request itself fails
+     * @throws RuntimeException        When the request gets no answer
      *
      * @codeCoverageIgnore
      */
     protected function embeddingRequest(array $payload): array
     {
         $url = $this->buildEmbeddingsUrl();
-        $ch = curl_init($url);
-
-        $rawHeaders = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'api-key: ' . $this->apiKey,
-            ],
-            CURLOPT_HEADERFUNCTION => function ($ch, $header) use (&$rawHeaders) {
-                $rawHeaders .= $header;
-
-                return strlen($header);
-            },
-        ]);
-        $this->timeouts->applyTo($ch);
-
-        $response = curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-
-        if ($error !== '') {
-            throw new RuntimeException("Azure OpenAI Embeddings API request failed: {$error}");
-        }
+        $answer = $this->http->send(new HttpRequest(
+            'POST',
+            $url,
+            ['Content-Type: application/json', 'api-key: ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
+        $response = $answer->body;
+        $httpCode = $answer->status;
 
         $data = json_decode($response, true);
-        $this->handleErrorResponse($httpCode, $data, $this->parseResponseHeaders($rawHeaders));
+        $this->handleErrorResponse($httpCode, $data, $answer->headers());
 
         return $data;
     }
 
     /**
-     * Make a streaming chat completions request via cURL.
+     * Make a streaming chat completions request.
      *
      * Buffers the full SSE response, then parses and yields each event as a
      * decoded JSON array. Stops when the [DONE] sentinel is received.
@@ -699,33 +650,29 @@ class AzureOpenAIProvider implements ProviderInterface, EmbeddingProviderInterfa
     protected function streamRequest(array $payload): Generator
     {
         $url = $this->buildChatUrl();
-        $ch = curl_init($url);
+        $stream = $this->http->stream(new HttpRequest(
+            'POST',
+            $url,
+            ['Content-Type: application/json', 'api-key: ' . $this->apiKey],
+            (string) json_encode($payload),
+        ));
 
-        $buffer = '';
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload),
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'api-key: ' . $this->apiKey,
-            ],
-            CURLOPT_WRITEFUNCTION => function ($ch, $data) use (&$buffer) {
-                $buffer .= $data;
+        if ($stream->status >= 400) {
+            yield from $this->eventsIn($stream->status, '', $stream->body());
 
-                return strlen($data);
-            },
-        ]);
-        $this->timeouts->applyToStream($ch);
+            return;
+        }
 
-        curl_exec($ch);
-        $this->timeouts->throwIfTimedOut($ch, $this->getName());
-
-        yield from $this->eventsIn((int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch), $buffer);
+        foreach ($stream->lines() as $line) {
+            yield from $this->eventsIn($stream->status, '', $line);
+        }
     }
 
     /**
      * The events of a streamed response, or the failure that came in their place: a request
      * that never reached the API, or one it refused.
+     *
+     * @param string $transportError Deprecated: the transport reports a request that got no answer, so nothing is passed here
      *
      * @return Generator<int, array<array-key, mixed>>
      */
